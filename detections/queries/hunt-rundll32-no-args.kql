@@ -1,0 +1,23 @@
+// Microsoft Defender for Endpoint / Microsoft Sentinel 狩猎
+// 目标：rundll32 命令行为空或未指定 DLL，且可能伴随网络活动
+
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName =~ "rundll32.exe"
+| where isempty(ProcessCommandLine)
+    or ProcessCommandLine matches regex @'(?i)^["'']?[a-z]:\\windows\\(system32|syswow64)\\rundll32\.exe["'']?\s*$'
+    or ProcessCommandLine matches regex @'(?i)^["'']?rundll32\.exe["'']?\s*$'
+| where ProcessCommandLine !contains ".dll"
+| project Timestamp, DeviceName, AccountName, InitiatingProcessFileName,
+          InitiatingProcessCommandLine, ProcessCommandLine, ProcessId,
+          InitiatingProcessId, FolderPath, SHA256
+| order by Timestamp desc
+
+// 关联外联（可选第二段）
+// DeviceNetworkEvents
+// | where Timestamp > ago(7d)
+// | where InitiatingProcessFileName =~ "rundll32.exe"
+// | where isempty(InitiatingProcessCommandLine)
+//     or InitiatingProcessCommandLine !contains ".dll"
+// | project Timestamp, DeviceName, RemoteIP, RemotePort, RemoteUrl,
+//           InitiatingProcessCommandLine, InitiatingProcessId
