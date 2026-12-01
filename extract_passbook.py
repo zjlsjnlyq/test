@@ -27,6 +27,24 @@ RE_ROW = re.compile(
 HEADERS = ["序号", "机构", "户名", "帐号", "印密状态", "存折号码", "日期", "摘要", "余额"]
 
 
+def read_text_auto(path: Path) -> tuple[str, str]:
+    """按内容识别编码。记事本默认按 ANSI(GBK) 打开，UTF-8 无 BOM 会乱码。"""
+    data = path.read_bytes()
+    markers = ("户名", "帐号", "中国信用", "存折号码", "活期储蓄")
+    best_text, best_enc, best_score = None, "gb18030", -1
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+        try:
+            text = data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        score = sum(text.count(m) for m in markers)
+        if score > best_score:
+            best_text, best_enc, best_score = text, enc, score
+    if best_text is None:
+        return data.decode("gb18030", errors="replace"), "gb18030"
+    return best_text, best_enc
+
+
 def clean(text: str) -> str:
     return CTRL.sub("", text)
 
@@ -45,7 +63,7 @@ def parse_amount(raw: str) -> str:
 
 
 def extract_file(path: Path) -> list[dict]:
-    raw = path.read_text(encoding="utf-8-sig", errors="ignore")
+    raw, _enc = read_text_auto(path)
     raw = clean(raw)
     parts = re.split(r"(?=中国信用合作)", raw)
     rows: list[dict] = []
@@ -122,7 +140,14 @@ def write_table(rows: list[dict], dest: Path) -> None:
 
     lines = [fmt(None), "|" + "|".join("-" * (widths[c] + 2) for c in cols) + "|"]
     lines.extend(fmt(r) for r in rows)
-    preview.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    preview.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    # 中文 Windows 记事本/老 Excel 双击常用 ANSI(GBK)
+    ansi = dest.with_name(dest.stem + "_ANSI.txt")
+    with ansi.open("w", encoding="gbk", newline="", errors="replace") as f:
+        w = csv.writer(f, delimiter="\t", lineterminator="\r\n")
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([r.get(c, "") for c in cols])
 
 
 def main() -> None:
@@ -133,6 +158,7 @@ def main() -> None:
     rows = collect(args.paths or [Path("samples")])
     write_table(rows, args.output)
     print(f"共提取 {len(rows)} 户 -> {args.output}")
+    print(f"ANSI(记事本可双击): {args.output.with_name(args.output.stem + '_ANSI.txt')}")
 
 
 if __name__ == "__main__":
