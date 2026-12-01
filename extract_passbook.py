@@ -9,28 +9,35 @@ import csv
 import re
 from pathlib import Path
 
-# 去掉打印控制符、分页符
 CTRL = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|[\x0c\x0e\x0f]")
 
-RE_ORG = re.compile(r"中国信用合作[（(]([^)）]+)[)）]")
-RE_HEADER = re.compile(
-    r"户名:\s*(.*?)\s+"
-    r"帐号:\s*(\S*)\s+"
-    r"印密状态:\s*(.*?)\s+"
-    r"存折号码:\s*(\S*)"
+RE_ORG = re.compile(
+    r"(?:中国信用合作|信用合作)[（(]([^)）]+)[)）]|中国信用合作[（(]([^)）]*)"
 )
-# 明细行：日期(8位) + 摘要 + 借方 + 贷方 + 余额 + 利息 + 操作员
+RE_HEADER = re.compile(
+    r"户\s*名\s*[:：]\s*(.*?)\s+"
+    r"帐\s*号\s*[:：]\s*(\S*)\s+"
+    r"(?:印密状态\s*[:：]\s*(.*?)\s+)?"
+    r"存折号码\s*[:：]\s*(\S*)"
+)
+RE_HEADER_ALT = re.compile(
+    r"户\s*名\s*[:：]\s*(.*?)\s+"
+    r"账\s*号\s*[:：]\s*(\S*)\s+"
+    r"(?:印密状态\s*[:：]\s*(.*?)\s+)?"
+    r"存折号码\s*[:：]\s*(\S*)"
+)
+# 表格竖线可能是 Unicode 盒线、竖线、全角竖线
 RE_ROW = re.compile(
-    r"┃\s*(\d{8})\s*┃\s*([^┃]*?)\s*┃\s*([^┃]*?)\s*┃\s*([^┃]*?)\s*┃\s*([^┃]*?)\s*┃"
+    r"[┃|｜]\s*(\d{8})\s*[┃|｜]\s*([^┃|｜]*?)\s*[┃|｜]\s*([^┃|｜]*?)\s*[┃|｜]\s*([^┃|｜]*?)\s*[┃|｜]\s*([^┃|｜]*?)\s*[┃|｜]"
 )
 
 HEADERS = ["序号", "机构", "户名", "帐号", "印密状态", "存折号码", "日期", "摘要", "余额"]
+SKIP_NAME = ("提取结果", "新建文本文档", "extract_passbook")
 
 
 def read_text_auto(path: Path) -> tuple[str, str]:
-    """按内容识别编码。记事本默认按 ANSI(GBK) 打开，UTF-8 无 BOM 会乱码。"""
     data = path.read_bytes()
-    markers = ("户名", "帐号", "中国信用", "存折号码", "活期储蓄")
+    markers = ("户名", "帐号", "账号", "中国信用", "存折号码", "活期储蓄", "储蓄帐页", "储蓄账页")
     best_text, best_enc, best_score = None, "gb18030", -1
     for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
         try:
@@ -62,20 +69,34 @@ def parse_amount(raw: str) -> str:
         return s
 
 
-def extract_file(path: Path) -> list[dict]:
-    raw, _enc = read_text_auto(path)
+def parse_org(part: str) -> str:
+    m = RE_ORG.search(part)
+    if not m:
+        return ""
+    g = next((x for x in m.groups() if x), "")
+    return re.sub(r"\s+", "", g.strip())
+
+
+def extract_file(path: Path) -> tuple[list[dict], str]:
+    raw, enc = read_text_auto(path)
     raw = clean(raw)
-    parts = re.split(r"(?=中国信用合作)", raw)
+    parts = re.split(r"(?=中国信用合作)|(?=活期储蓄帐页)|(?=活期储蓄账页)", raw)
+    if len(parts) <= 1:
+        parts = re.split(r"(?=户\s*名\s*[:：])", raw)
     rows: list[dict] = []
     for part in parts:
-        if "户名:" not in part and "户名：" not in part:
+        if not re.search(r"户\s*名\s*[:：]", part):
             continue
-        org_m = RE_ORG.search(part)
-        org = re.sub(r"\s+", "", org_m.group(1).strip()) if org_m else ""
-        hdr = RE_HEADER.search(part.replace("：", ":"))
+        org = parse_org(part)
+        unified = part.replace("：", ":")
+        hdr = RE_HEADER.search(unified) or RE_HEADER_ALT.search(unified)
         if not hdr:
             continue
-        name, acct, seal, booklet = (x.strip() for x in hdr.groups())
+        name, acct, seal, booklet = hdr.group(1), hdr.group(2), hdr.group(3), hdr.group(4)
+        name = (name or "").strip()
+        acct = (acct or "").strip()
+        seal = (seal or "").strip()
+        booklet = (booklet or "").strip()
         first = RE_ROW.search(part)
         date = summary = balance = ""
         if first:
@@ -95,26 +116,49 @@ def extract_file(path: Path) -> list[dict]:
                 "来源文件": path.name,
             }
         )
-    return rows
+    return rows, enc
 
 
-def collect(inputs: list[Path]) -> list[dict]:
+def list_txt_files(inputs: list[Path]) -> list[Path]:
     files: list[Path] = []
     for p in inputs:
         if p.is_dir():
-            files.extend(sorted(p.glob("*.txt")))
-            files.extend(sorted(p.glob("*.TXT")))
+            files.extend(sorted(p.rglob("*.txt")))
+            files.extend(sorted(p.rglob("*.TXT")))
         elif p.is_file():
             files.append(p)
     seen: set[Path] = set()
+    out: list[Path] = []
+    for f in files:
+        rp = f.resolve()
+        if rp in seen:
+            continue
+        if any(k in f.name for k in SKIP_NAME):
+            continue
+        seen.add(rp)
+        out.append(f)
+    return out
+
+
+def collect(inputs: list[Path], verbose: bool = True) -> list[dict]:
+    files = list_txt_files(inputs)
+    print(f"扫描到 TXT {len(files)} 个")
+    for f in files[:30]:
+        print(f"  - {f}")
+    if len(files) > 30:
+        print(f"  ... 还有 {len(files) - 30} 个")
+
     out: list[dict] = []
     seq = 1
     for f in files:
-        rp = f.resolve()
-        if rp in seen or f.name.startswith("提取"):
-            continue
-        seen.add(rp)
-        for rec in extract_file(f):
+        recs, enc = extract_file(f)
+        if verbose:
+            print(f"  [{enc}] {f.name}: {len(recs)} 户")
+        if verbose and not recs:
+            sample, _ = read_text_auto(f)
+            sample = clean(sample)[:240].replace("\r", " ").replace("\n", " / ")
+            print(f"    未能识别，文件开头: {sample}")
+        for rec in recs:
             rec["序号"] = str(seq)
             seq += 1
             out.append(rec)
@@ -124,9 +168,7 @@ def collect(inputs: list[Path]) -> list[dict]:
 def write_table(rows: list[dict], dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     cols = HEADERS
-    # 制表符分隔，Excel 可直接打开；同时写一份 | 线表格方便预览
-    tsv = dest
-    with tsv.open("w", encoding="utf-8-sig", newline="") as f:
+    with dest.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f, delimiter="\t", lineterminator="\r\n")
         w.writerow(cols)
         for r in rows:
@@ -134,6 +176,7 @@ def write_table(rows: list[dict], dest: Path) -> None:
 
     preview = dest.with_name(dest.stem + "_预览.txt")
     widths = {c: max(len(c), max((len(str(r.get(c, ""))) for r in rows), default=0)) for c in cols}
+
     def fmt(row: dict | None) -> str:
         src = {c: c for c in cols} if row is None else row
         return "| " + " | ".join(str(src.get(c, "")).ljust(widths[c]) for c in cols) + " |"
@@ -141,7 +184,6 @@ def write_table(rows: list[dict], dest: Path) -> None:
     lines = [fmt(None), "|" + "|".join("-" * (widths[c] + 2) for c in cols) + "|"]
     lines.extend(fmt(r) for r in rows)
     preview.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
-    # 中文 Windows 记事本/老 Excel 双击常用 ANSI(GBK)
     ansi = dest.with_name(dest.stem + "_ANSI.txt")
     with ansi.open("w", encoding="gbk", newline="", errors="replace") as f:
         w = csv.writer(f, delimiter="\t", lineterminator="\r\n")
@@ -152,13 +194,17 @@ def write_table(rows: list[dict], dest: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="提取活期储蓄帐页 TXT 为表格")
-    ap.add_argument("paths", nargs="*", type=Path, default=[Path("samples")])
-    ap.add_argument("-o", "--output", type=Path, default=Path("output/提取结果.txt"))
+    ap.add_argument("paths", nargs="*", type=Path, default=[Path(".")])
+    ap.add_argument("-o", "--output", type=Path, default=Path("新建文本文档.txt"))
     args = ap.parse_args()
-    rows = collect(args.paths or [Path("samples")])
+    inputs = args.paths or [Path(".")]
+    rows = collect(inputs)
     write_table(rows, args.output)
     print(f"共提取 {len(rows)} 户 -> {args.output}")
     print(f"ANSI(记事本可双击): {args.output.with_name(args.output.stem + '_ANSI.txt')}")
+    if not rows:
+        print("结果为 0：请确认 python 后面的文件夹就是帐页 TXT 所在目录。")
+        print("命令示例: python extract_passbook.py D:\\laozhangye -o D:\\laozhangye\\新建文本文档.txt")
 
 
 if __name__ == "__main__":
